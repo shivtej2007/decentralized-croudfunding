@@ -32,49 +32,226 @@ const SEPOLIA_PARAMS = {
   blockExplorerUrls: ["https://sepolia.etherscan.io"]
 };
 
-export async function ensureSepoliaNetwork() {
-  if (!window.ethereum) throw new Error("MetaMask is not installed. Please install the MetaMask extension.");
-  const currentChainId = await window.ethereum.request({ method: "eth_chainId" });
-  if (currentChainId?.toLowerCase() === SEPOLIA_CHAIN_ID_HEX.toLowerCase()) return;
+// Track EIP-6963 announced providers so MetaMask is selected even when other
+// wallets (e.g. Nightly) overwrite window.ethereum.
+const announcedProviders = new Map();
+let activeMetaMaskProvider = null;
 
-  try {
-    await window.ethereum.request({
-      method: "wallet_switchEthereumChain",
-      params: [{ chainId: SEPOLIA_CHAIN_ID_HEX }]
-    });
-  } catch (err) {
-    // 4902 = chain has not been added to MetaMask yet
-    if (err?.code === 4902) {
-      await window.ethereum.request({
-        method: "wallet_addEthereumChain",
-        params: [SEPOLIA_PARAMS]
-      });
-    } else {
-      throw new Error(`Please switch MetaMask to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
-    }
-  }
+function recordAnnouncement(event) {
+  const detail = event?.detail;
+  if (!detail?.info?.uuid || !detail?.provider) return;
+  announcedProviders.set(detail.info.uuid, detail);
 }
 
-export async function connectWallet() {
-  if (!window.ethereum) throw new Error("MetaMask is not installed. Please install the MetaMask extension.");
-  if (!address || !/^0x[a-fA-F0-9]{40}$/.test(address)) {
+if (typeof window !== "undefined") {
+  window.addEventListener("eip6963:announceProvider", recordAnnouncement);
+  window.dispatchEvent(new Event("eip6963:requestProvider"));
+}
+
+function isExactMetaMaskInfo(info) {
+  return info?.rdns?.toLowerCase() === "io.metamask";
+}
+
+function isMetaMaskLikeInfo(info) {
+  const rdns = info?.rdns?.toLowerCase() || "";
+  const name = info?.name?.toLowerCase() || "";
+  return rdns.startsWith("io.metamask.") || name === "metamask" || name.includes("metamask");
+}
+
+function isNonMetaMaskExtension(provider) {
+  return Boolean(
+    provider?.isNightly ||
+    provider?.isPhantom ||
+    provider?.isCoinbaseWallet ||
+    provider?.isBraveWallet ||
+    provider?.isRabby ||
+    provider?.isOkxWallet ||
+    provider?.isTrust ||
+    provider?.isTrustWallet
+  );
+}
+
+function pickMetaMaskFromState() {
+  const entries = [...announcedProviders.values()];
+  const exact = entries.find((e) => isExactMetaMaskInfo(e.info));
+  if (exact) return exact.provider;
+
+  const metaMaskLike = entries.find((e) => isMetaMaskLikeInfo(e.info));
+  if (metaMaskLike) return metaMaskLike.provider;
+
+  // Fallback only if EIP-6963 did not announce MetaMask (never pick Nightly).
+  if (typeof window === "undefined" || !window.ethereum) return null;
+
+  if (Array.isArray(window.ethereum.providers)) {
+    const found = window.ethereum.providers.find(
+      (p) => p?.isMetaMask && !isNonMetaMaskExtension(p)
+    );
+    if (found) return found;
+  }
+
+  if (window.ethereum.isMetaMask && !isNonMetaMaskExtension(window.ethereum)) {
+    return window.ethereum;
+  }
+
+  return null;
+}
+
+export async function findMetaMaskProvider(waitMs = 300) {
+  if (typeof window === "undefined") return null;
+
+  window.dispatchEvent(new Event("eip6963:requestProvider"));
+  let found = pickMetaMaskFromState();
+  if (found) {
+    activeMetaMaskProvider = found;
+    return found;
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  found = pickMetaMaskFromState();
+  if (found) {
+    activeMetaMaskProvider = found;
+  }
+  return found;
+}
+
+export function getActiveMetaMaskProvider() {
+  return activeMetaMaskProvider;
+}
+
+export function getErrorCode(error) {
+  return (
+    error?.code ??
+    error?.info?.error?.code ??
+    error?.error?.code ??
+    error?.cause?.code ??
+    error?.data?.originalError?.code
+  );
+}
+
+function normalizeProviderError(error, fallbackMessage) {
+  const code = getErrorCode(error);
+  if (code === 4001 || code === "ACTION_REJECTED") {
+    return new Error("Request rejected in MetaMask. Approve the prompt to continue.");
+  }
+  if (code === -32002) {
+    return new Error("A MetaMask request is already pending. Open the MetaMask extension to approve or reject it.");
+  }
+  return error instanceof Error ? error : new Error(fallbackMessage);
+}
+
+export function hasContractAddress() {
+  return Boolean(address && /^0x[a-fA-F0-9]{40}$/.test(address));
+}
+
+export function getContractAddress() {
+  return address;
+}
+
+export function assertContractAddress() {
+  if (!hasContractAddress()) {
     throw new Error(
       `Deploy MilestoneCrowdfunding to ${NETWORK_NAME} and set VITE_CONTRACT_ADDRESS in crowdfunding-frontend/.env.`
     );
   }
-  await ensureSepoliaNetwork();
-  const provider = new BrowserProvider(window.ethereum);
-  await provider.send("eth_requestAccounts", []);
+}
+
+export async function ensureSepoliaNetwork(walletProvider = activeMetaMaskProvider) {
+  if (!walletProvider) {
+    throw new Error("MetaMask is not installed or was not detected. Please install or enable the MetaMask extension.");
+  }
+
+  let currentChainId;
+  try {
+    currentChainId = await walletProvider.request({ method: "eth_chainId" });
+  } catch (err) {
+    throw normalizeProviderError(err, "Unable to read the active network from MetaMask.");
+  }
+
+  if (currentChainId?.toLowerCase() === SEPOLIA_CHAIN_ID_HEX.toLowerCase()) return;
+
+  try {
+    await walletProvider.request({
+      method: "wallet_switchEthereumChain",
+      params: [{ chainId: SEPOLIA_CHAIN_ID_HEX }]
+    });
+  } catch (err) {
+    const code = getErrorCode(err);
+    // 4902 = chain has not been added to MetaMask yet
+    if (code === 4902) {
+      try {
+        await walletProvider.request({
+          method: "wallet_addEthereumChain",
+          params: [SEPOLIA_PARAMS]
+        });
+      } catch (addErr) {
+        const addCode = getErrorCode(addErr);
+        if (addCode === 4001 || addCode === -32002) {
+          throw normalizeProviderError(addErr, `Could not add ${NETWORK_NAME} to MetaMask.`);
+        }
+        throw new Error(
+          `Could not add ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}) to MetaMask. Please add it manually and try again.`
+        );
+      }
+    } else if (code === 4001 || code === -32002) {
+      throw normalizeProviderError(err, `Please switch MetaMask to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
+    } else {
+      throw new Error(`Please switch MetaMask to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
+    }
+  }
+
+  const verifiedChainId = await walletProvider.request({ method: "eth_chainId" });
+  if (verifiedChainId?.toLowerCase() !== SEPOLIA_CHAIN_ID_HEX.toLowerCase()) {
+    throw new Error(`Please switch MetaMask to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
+  }
+}
+
+export async function createSignedSession(walletProvider = activeMetaMaskProvider) {
+  assertContractAddress();
+  if (!walletProvider) {
+    throw new Error("MetaMask is not installed or was not detected. Please install or enable the MetaMask extension.");
+  }
+  const provider = new BrowserProvider(walletProvider);
   const signer = await provider.getSigner();
   const contract = new Contract(address, abi, signer);
-  return { provider, signer, contract, account: await signer.getAddress() };
+  const account = await signer.getAddress();
+  return { provider, signer, contract, account, walletProvider };
+}
+
+export async function connectWallet() {
+  assertContractAddress();
+
+  const walletProvider = await findMetaMaskProvider();
+  if (!walletProvider) {
+    throw new Error(
+      "MetaMask is not installed or was not detected. Please install or enable the MetaMask extension (Nightly is ignored) and refresh the page."
+    );
+  }
+
+  // Request accounts first, then switch/add Sepolia on the same MetaMask provider.
+  let accounts;
+  try {
+    accounts = await walletProvider.request({ method: "eth_requestAccounts" });
+  } catch (err) {
+    throw normalizeProviderError(err, "MetaMask connection request failed.");
+  }
+
+  if (!Array.isArray(accounts) || !accounts.length) {
+    throw new Error("No MetaMask account was selected. Please unlock MetaMask and select an account.");
+  }
+
+  await ensureSepoliaNetwork(walletProvider);
+  activeMetaMaskProvider = walletProvider;
+
+  return createSignedSession(walletProvider);
 }
 
 const readProvider = new JsonRpcProvider(SEPOLIA_PARAMS.rpcUrls[0]);
 
 export function readContract() {
-  if (!address || !/^0x[a-fA-F0-9]{40}$/.test(address)) {
-    throw new Error(`Set VITE_CONTRACT_ADDRESS for ${NETWORK_NAME} in crowdfunding-frontend/.env first.`);
+  if (!hasContractAddress()) {
+    throw new Error(
+      `Deploy MilestoneCrowdfunding to ${NETWORK_NAME} and set VITE_CONTRACT_ADDRESS in crowdfunding-frontend/.env.`
+    );
   }
   return new Contract(address, abi, readProvider);
 }

@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { connectWallet, readContract, eth, toWei } from "./services/contract";
+import { useCallback, useEffect, useState } from "react";
+import {
+  connectWallet,
+  createSignedSession,
+  ensureSepoliaNetwork,
+  getErrorCode,
+  readContract,
+  SEPOLIA_CHAIN_ID,
+  SEPOLIA_CHAIN_ID_HEX,
+  NETWORK_NAME,
+  eth,
+  toWei
+} from "./services/contract";
 
 const campaignStates = ["Active", "Funded", "Failed", "Halted", "Completed"];
 const milestoneStates = ["Pending", "Under Vote", "Rejected", "Released"];
@@ -8,9 +19,19 @@ function shortAddress(value = "") {
   return value ? `${value.slice(0, 6)}...${value.slice(-4)}` : "";
 }
 function errorText(error) {
+  const code = getErrorCode(error);
+  if (code === 4001 || code === "ACTION_REJECTED") {
+    return "Request rejected in MetaMask. Approve the prompt to continue.";
+  }
+  if (code === -32002) {
+    return "A MetaMask request is already pending. Open the MetaMask extension to approve or reject it.";
+  }
   const raw = error?.shortMessage || error?.reason || error?.info?.error?.message || error?.message || "Something went wrong.";
   if (/OutOfFunds|INSUFFICIENT_FUNDS|insufficient funds/i.test(raw)) {
     return "Insufficient test ETH in the connected MetaMask account to cover the transaction value and gas. Try a smaller ETH amount, switch to a funded account, or get test ETH from a Sepolia faucet.";
+  }
+  if (/network changed/i.test(raw)) {
+    return `MetaMask network changed. Please stay on ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}) and try again.`;
   }
   return raw;
 }
@@ -19,8 +40,10 @@ function dateText(seconds) {
 }
 
 export default function App() {
+  const [walletProvider, setWalletProvider] = useState(null);
   const [contract, setContract] = useState(null);
   const [account, setAccount] = useState("");
+  const [wrongNetwork, setWrongNetwork] = useState(false);
   const [campaigns, setCampaigns] = useState([]);
   const [selected, setSelected] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -63,14 +86,90 @@ export default function App() {
     }
   }, [contract, refresh]);
 
+  useEffect(() => {
+    if (!walletProvider || typeof walletProvider.on !== "function") return;
+
+    const handleAccountsChanged = async (accounts) => {
+      if (!Array.isArray(accounts) || !accounts.length) {
+        setAccount("");
+        setContract(null);
+        setWrongNetwork(false);
+        setNotice("MetaMask wallet disconnected.");
+        return;
+      }
+
+      try {
+        const chainId = await walletProvider.request({ method: "eth_chainId" });
+        const onSepolia = chainId?.toLowerCase() === SEPOLIA_CHAIN_ID_HEX.toLowerCase();
+        setAccount(accounts[0]);
+        setWrongNetwork(!onSepolia);
+        if (onSepolia) {
+          const session = await createSignedSession(walletProvider);
+          setContract(session.contract);
+          setAccount(session.account);
+          setError("");
+          await refresh(session.contract);
+          setNotice(`Switched to account ${shortAddress(session.account)}.`);
+        } else {
+          setContract(null);
+          setError(`Wrong network selected in MetaMask. Switch to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
+        }
+      } catch (e) {
+        setError(errorText(e));
+      }
+    };
+
+    const handleChainChanged = async (chainId) => {
+      const onSepolia = chainId?.toLowerCase() === SEPOLIA_CHAIN_ID_HEX.toLowerCase();
+      setWrongNetwork(!onSepolia);
+
+      if (!onSepolia) {
+        setContract(null);
+        setNotice("");
+        setError(`Wrong network selected in MetaMask. Switch to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
+        return;
+      }
+
+      try {
+        const accounts = await walletProvider.request({ method: "eth_accounts" });
+        if (Array.isArray(accounts) && accounts.length) {
+          const session = await createSignedSession(walletProvider);
+          setContract(session.contract);
+          setAccount(session.account);
+          setError("");
+          await refresh(session.contract);
+          setNotice(`Connected to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
+        } else {
+          setAccount("");
+          setContract(null);
+          setError("");
+        }
+      } catch (e) {
+        setError(errorText(e));
+      }
+    };
+
+    walletProvider.on("accountsChanged", handleAccountsChanged);
+    walletProvider.on("chainChanged", handleChainChanged);
+
+    return () => {
+      if (typeof walletProvider.removeListener === "function") {
+        walletProvider.removeListener("accountsChanged", handleAccountsChanged);
+        walletProvider.removeListener("chainChanged", handleChainChanged);
+      }
+    };
+  }, [walletProvider, refresh]);
+
   async function connect() {
     setBusy(true); setError(""); setNotice("");
     try {
       const result = await connectWallet();
+      setWalletProvider(result.walletProvider);
       setContract(result.contract);
       setAccount(result.account);
+      setWrongNetwork(false);
       await refresh(result.contract);
-      setNotice("Wallet connected successfully.");
+      setNotice(`MetaMask connected on ${NETWORK_NAME} (${shortAddress(result.account)}).`);
     } catch (e) { setError(errorText(e)); }
     finally { setBusy(false); }
   }
@@ -79,12 +178,25 @@ export default function App() {
     setBusy(true); setError(""); setNotice("");
     try {
       let active = contract;
-      if (!active) {
-        const connected = await connectWallet();
+      let providerToUse = walletProvider;
+
+      if (!providerToUse || !account || !active || wrongNetwork) {
+        const connected = providerToUse && account
+          ? await (async () => {
+              await ensureSepoliaNetwork(providerToUse);
+              return createSignedSession(providerToUse);
+            })()
+          : await connectWallet();
+        providerToUse = connected.walletProvider;
         active = connected.contract;
+        setWalletProvider(connected.walletProvider);
         setContract(connected.contract);
         setAccount(connected.account);
+        setWrongNetwork(false);
+      } else {
+        await ensureSepoliaNetwork(providerToUse);
       }
+
       const tx = await action(active);
       await tx.wait();
       await refresh(active);
@@ -158,7 +270,7 @@ export default function App() {
       <nav><button className={!selected ? "nav-active" : ""} onClick={() => setSelected(null)}>Campaigns</button>
         <button onClick={() => setShowCreate(true)}>Create Campaign</button></nav>
       <button className="wallet-btn" onClick={connect} disabled={busy}>
-        {account ? shortAddress(account) : "Connect Wallet"}
+        {account ? (wrongNetwork ? `Switch to ${NETWORK_NAME}` : shortAddress(account)) : "Connect Wallet"}
       </button>
     </header>
 
@@ -176,7 +288,7 @@ export default function App() {
 
       {showCreate && <CreateCampaign onClose={() => setShowCreate(false)} onSubmit={createCampaign} busy={busy} />}
 
-      {detail ? <CampaignDetail campaign={detail} account={account} busy={busy}
+      {detail ? <CampaignDetail campaign={detail} account={account} contract={contract} busy={busy}
         amount={amount} setAmount={setAmount} proof={proof} setProof={setProof}
         onBack={() => setSelected(null)} onFund={() => fund(detail.id)}
         onSubmitProof={async () => {
@@ -241,21 +353,24 @@ function CreateCampaign({ onClose, onSubmit, busy }) {
   </form></div>;
 }
 
-function CampaignDetail({ campaign: c, account, busy, amount, setAmount, proof, setProof,
+function CampaignDetail({ campaign: c, account, contract, busy, amount, setAmount, proof, setProof,
   onBack, onFund, onSubmitProof, onVote, onFinalize, onResolve, onRefund, onCancel }) {
   const [myContribution, setMyContribution] = useState("0");
   useEffect(() => {
     let live = true;
     (async () => {
+      if (!account) {
+        if (live) setMyContribution("0");
+        return;
+      }
       try {
-        if (!window.ethereum) return;
-        const readOnly = readContract();
-        const [accounts] = await window.ethereum.request({ method: "eth_accounts" });
-        if (accounts && live) setMyContribution(eth(await readOnly.contributions(c.id, accounts)));
+        const target = contract || readContract();
+        const value = await target.contributions(c.id, account);
+        if (live) setMyContribution(eth(value));
       } catch {}
     })();
     return () => { live = false; };
-  }, [c.id, account]);
+  }, [c.id, account, contract]);
 
   const isCreator = account && account.toLowerCase() === c.creator.toLowerCase();
   const current = c.milestones[c.currentMilestone];

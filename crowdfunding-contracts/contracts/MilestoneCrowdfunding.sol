@@ -63,6 +63,8 @@ contract MilestoneCrowdfunding {
     uint256 private _campaignCount;
     mapping(uint256 => Campaign) private _campaigns;
     mapping(uint256 => mapping(address => uint256)) public contributions;
+    // Pull-payment balances credited when a milestone is approved
+    mapping(address => uint256) public pendingWithdrawals;
     // campaignId => milestoneIndex => attempt => voter => voted
     mapping(uint256 => mapping(uint256 => mapping(uint8 => mapping(address => bool)))) private _hasVoted;
 
@@ -73,6 +75,8 @@ contract MilestoneCrowdfunding {
     event MilestoneSubmitted(uint256 indexed id, uint8 indexed milestoneIndex, string proofURI, uint64 voteEnd);
     event Voted(uint256 indexed id, uint8 indexed milestoneIndex, address indexed voter, bool approve, uint256 weight);
     event MilestoneResolved(uint256 indexed id, uint8 indexed milestoneIndex, uint8 status, uint256 payout);
+    event PayoutCredited(uint256 indexed id, uint8 indexed milestoneIndex, address indexed creator, uint256 amount);
+    event Withdrawn(address indexed creator, uint256 amount);
     event Refunded(uint256 indexed id, address indexed backer, uint256 amount);
 
     function campaignCount() external view returns (uint256) {
@@ -234,8 +238,10 @@ contract MilestoneCrowdfunding {
                 c.status = uint8(CampaignStatus.Completed);
             }
 
-            (bool ok, ) = payable(c.creator).call{value: payout}("");
-            require(ok, "Payout transfer failed");
+            // Pull-payment: credit creator instead of pushing ETH so a reverting
+            // recipient contract cannot permanently block milestone resolution.
+            pendingWithdrawals[c.creator] += payout;
+            emit PayoutCredited(id, idx, c.creator, payout);
         } else {
             m.status = uint8(MilestoneStatus.Rejected);
             if (m.attempts >= MAX_ATTEMPTS) {
@@ -246,12 +252,24 @@ contract MilestoneCrowdfunding {
         emit MilestoneResolved(id, idx, m.status, payout);
     }
 
+    function withdraw() external {
+        uint256 amount = pendingWithdrawals[msg.sender];
+        require(amount > 0, "Nothing to withdraw");
+        pendingWithdrawals[msg.sender] = 0;
+
+        (bool ok, ) = payable(msg.sender).call{value: amount}("");
+        require(ok, "Withdrawal transfer failed");
+
+        emit Withdrawn(msg.sender, amount);
+    }
+
     function refund(uint256 id) external {
         Campaign storage c = _getCampaignStorage(id);
         require(
             c.status == uint8(CampaignStatus.Failed) || c.status == uint8(CampaignStatus.Halted),
             "Refunds unavailable"
         );
+        require(c.raised > 0, "No contributions");
 
         uint256 contrib = contributions[id][msg.sender];
         require(contrib > 0, "No contribution to refund");
@@ -262,6 +280,15 @@ contract MilestoneCrowdfunding {
         require(ok, "Refund transfer failed");
 
         emit Refunded(id, msg.sender, amount);
+    }
+
+    function hasVoted(
+        uint256 id,
+        uint8 milestoneIndex,
+        uint8 attempt,
+        address voter
+    ) external view returns (bool) {
+        return _hasVoted[id][milestoneIndex][attempt][voter];
     }
 
     function getCampaign(uint256 id) external view returns (CampaignView memory) {

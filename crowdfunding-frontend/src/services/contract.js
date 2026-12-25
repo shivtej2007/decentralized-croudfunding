@@ -1,8 +1,8 @@
 import { BrowserProvider, Contract, JsonRpcProvider, parseEther, formatEther } from "ethers";
 
-// ABI follows the Campaign and Milestone structures and function signatures
-// described in the project report. For deployment, the safest option is to
-// replace this with the ABI from your compiled MilestoneCrowdfunding artifact.
+// Core ABI matches both the deployed v1 MilestoneCrowdfunding contract on Sepolia
+// and the upgraded v2 contract. Optional v2 helpers are kept in v2Abi so the frontend
+// gracefully supports both without breaking reads against v1 deployments.
 export const abi = [
   "function campaignCount() view returns (uint256)",
   "function createCampaign(string title,string description,uint256 goal,uint256 durationDays,string[] msTitles,uint8[] msPercents) returns (uint256)",
@@ -18,18 +18,26 @@ export const abi = [
   "function getMilestones(uint256 id) view returns (tuple(string title,uint8 percent,uint8 status,string proofURI,uint64 voteEnd,uint256 yesWeight,uint256 noWeight,uint8 attempts)[])"
 ];
 
+export const v2Abi = [
+  ...abi,
+  "function hasVoted(uint256 id,uint8 milestoneIndex,uint8 attempt,address voter) view returns (bool)",
+  "function pendingWithdrawals(address creator) view returns (uint256)",
+  "function withdraw()"
+];
+
 const address = import.meta.env.VITE_CONTRACT_ADDRESS;
 
 export const SEPOLIA_CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID || 11155111);
 export const SEPOLIA_CHAIN_ID_HEX = `0x${SEPOLIA_CHAIN_ID.toString(16)}`;
 export const NETWORK_NAME = import.meta.env.VITE_NETWORK_NAME || "Sepolia";
+export const EXPLORER_BASE_URL = "https://sepolia.etherscan.io";
 
 const SEPOLIA_PARAMS = {
   chainId: SEPOLIA_CHAIN_ID_HEX,
   chainName: "Sepolia Test Network",
   nativeCurrency: { name: "Sepolia ETH", symbol: "ETH", decimals: 18 },
   rpcUrls: ["https://ethereum-sepolia-rpc.publicnode.com"],
-  blockExplorerUrls: ["https://sepolia.etherscan.io"]
+  blockExplorerUrls: [EXPLORER_BASE_URL]
 };
 
 // Track EIP-6963 announced providers so MetaMask is selected even when other
@@ -144,7 +152,7 @@ export function hasContractAddress() {
 }
 
 export function getContractAddress() {
-  return address;
+  return address || "";
 }
 
 export function assertContractAddress() {
@@ -176,7 +184,6 @@ export async function ensureSepoliaNetwork(walletProvider = activeMetaMaskProvid
     });
   } catch (err) {
     const code = getErrorCode(err);
-    // 4902 = chain has not been added to MetaMask yet
     if (code === 4902) {
       try {
         await walletProvider.request({
@@ -212,9 +219,45 @@ export async function createSignedSession(walletProvider = activeMetaMaskProvide
   }
   const provider = new BrowserProvider(walletProvider);
   const signer = await provider.getSigner();
-  const contract = new Contract(address, abi, signer);
+  const contract = new Contract(address, v2Abi, signer);
   const account = await signer.getAddress();
   return { provider, signer, contract, account, walletProvider };
+}
+
+// Silent auto-reconnect using eth_accounts (never triggers a MetaMask popup).
+export async function getAuthorizedSession() {
+  if (!hasContractAddress()) return null;
+  const walletProvider = await findMetaMaskProvider(250);
+  if (!walletProvider) return null;
+
+  let accounts;
+  try {
+    accounts = await walletProvider.request({ method: "eth_accounts" });
+  } catch {
+    return null;
+  }
+
+  if (!Array.isArray(accounts) || !accounts.length) return null;
+
+  let chainId;
+  try {
+    chainId = await walletProvider.request({ method: "eth_chainId" });
+  } catch {
+    return null;
+  }
+
+  const onSepolia = chainId?.toLowerCase() === SEPOLIA_CHAIN_ID_HEX.toLowerCase();
+  if (!onSepolia) {
+    return {
+      walletProvider,
+      account: accounts[0],
+      contract: null,
+      wrongNetwork: true
+    };
+  }
+
+  const session = await createSignedSession(walletProvider);
+  return { ...session, wrongNetwork: false };
 }
 
 export async function connectWallet() {
@@ -227,7 +270,6 @@ export async function connectWallet() {
     );
   }
 
-  // Request accounts first, then switch/add Sepolia on the same MetaMask provider.
   let accounts;
   try {
     accounts = await walletProvider.request({ method: "eth_requestAccounts" });
@@ -248,12 +290,43 @@ export async function connectWallet() {
 const readProvider = new JsonRpcProvider(SEPOLIA_PARAMS.rpcUrls[0]);
 
 export function readContract() {
-  if (!hasContractAddress()) {
-    throw new Error(
-      `Deploy MilestoneCrowdfunding to ${NETWORK_NAME} and set VITE_CONTRACT_ADDRESS in crowdfunding-frontend/.env.`
-    );
+  assertContractAddress();
+  return new Contract(address, v2Abi, readProvider);
+}
+
+export async function getAccountBalance(account, walletProvider = null) {
+  if (!account) return "0";
+  try {
+    if (walletProvider) {
+      const provider = new BrowserProvider(walletProvider);
+      return formatEther(await provider.getBalance(account));
+    }
+    return formatEther(await readProvider.getBalance(account));
+  } catch {
+    return null;
   }
-  return new Contract(address, abi, readProvider);
+}
+
+// Graceful optional v2 read: returns boolean when contract supports hasVoted, or null on v1 deployments.
+export async function checkHasVoted(id, milestoneIndex, attempt, voter, activeContract = null) {
+  if (!voter || attempt <= 0) return null;
+  try {
+    const target = activeContract || readContract();
+    return Boolean(await target.hasVoted(id, milestoneIndex, attempt, voter));
+  } catch {
+    return null;
+  }
+}
+
+// Graceful optional v2 read: returns pending withdrawal bigint, or null when v1 contract lacks it.
+export async function getPendingWithdrawal(account, activeContract = null) {
+  if (!account) return null;
+  try {
+    const target = activeContract || readContract();
+    return await target.pendingWithdrawals(account);
+  } catch {
+    return null;
+  }
 }
 
 export const eth = (value) => formatEther(value ?? 0n);

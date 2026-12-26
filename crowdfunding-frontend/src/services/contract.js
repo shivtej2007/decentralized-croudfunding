@@ -32,11 +32,17 @@ export const SEPOLIA_CHAIN_ID_HEX = `0x${SEPOLIA_CHAIN_ID.toString(16)}`;
 export const NETWORK_NAME = import.meta.env.VITE_NETWORK_NAME || "Sepolia";
 export const EXPLORER_BASE_URL = "https://sepolia.etherscan.io";
 
+const SEPOLIA_RPC_URLS = [
+  "https://ethereum-sepolia-rpc.publicnode.com",
+  "https://sepolia.drpc.org",
+  "https://rpc.sepolia.org"
+];
+
 const SEPOLIA_PARAMS = {
   chainId: SEPOLIA_CHAIN_ID_HEX,
   chainName: "Sepolia Test Network",
   nativeCurrency: { name: "Sepolia ETH", symbol: "ETH", decimals: 18 },
-  rpcUrls: ["https://ethereum-sepolia-rpc.publicnode.com"],
+  rpcUrls: SEPOLIA_RPC_URLS,
   blockExplorerUrls: [EXPLORER_BASE_URL]
 };
 
@@ -287,11 +293,34 @@ export async function connectWallet() {
   return createSignedSession(walletProvider);
 }
 
-const readProvider = new JsonRpcProvider(SEPOLIA_PARAMS.rpcUrls[0]);
+let readProviderIndex = 0;
+let readProvider = new JsonRpcProvider(SEPOLIA_RPC_URLS[0]);
+const v2SupportCache = new Map(); // address (lowercase) -> boolean
 
 export function readContract() {
   assertContractAddress();
   return new Contract(address, v2Abi, readProvider);
+}
+
+// Rotate to the next public Sepolia RPC if the active endpoint fails/rate-limits.
+export function rotateReadProvider() {
+  readProviderIndex = (readProviderIndex + 1) % SEPOLIA_RPC_URLS.length;
+  readProvider = new JsonRpcProvider(SEPOLIA_RPC_URLS[readProviderIndex]);
+  return readContract();
+}
+
+export async function runWithReadFallback(fn) {
+  let lastError;
+  for (let attempt = 0; attempt < SEPOLIA_RPC_URLS.length; attempt++) {
+    try {
+      const target = readContract();
+      return await fn(target);
+    } catch (err) {
+      lastError = err;
+      rotateReadProvider();
+    }
+  }
+  throw lastError;
 }
 
 export async function getAccountBalance(account, walletProvider = null) {
@@ -307,13 +336,35 @@ export async function getAccountBalance(account, walletProvider = null) {
   }
 }
 
-// Graceful optional v2 read: returns boolean when contract supports hasVoted, or null on v1 deployments.
+function cacheKeyForContract(target) {
+  return String(target?.target || address || "").toLowerCase();
+}
+
+function isMissingFunctionError(err) {
+  const code = getErrorCode(err);
+  const msg = String(err?.shortMessage || err?.message || "");
+  return (
+    code === "CALL_EXCEPTION" ||
+    code === "BAD_DATA" ||
+    /missing revert data|could not decode result|function selector/i.test(msg)
+  );
+}
+
+// Graceful optional v2 read: caches false after first missing-function revert
+// so v1 deployments are never spammed with failing eth_call requests.
 export async function checkHasVoted(id, milestoneIndex, attempt, voter, activeContract = null) {
   if (!voter || attempt <= 0) return null;
+  const target = activeContract || readContract();
+  const key = cacheKeyForContract(target);
+  if (v2SupportCache.get(key) === false) return null;
   try {
-    const target = activeContract || readContract();
-    return Boolean(await target.hasVoted(id, milestoneIndex, attempt, voter));
-  } catch {
+    const result = Boolean(await target.hasVoted(id, milestoneIndex, attempt, voter));
+    v2SupportCache.set(key, true);
+    return result;
+  } catch (err) {
+    if (isMissingFunctionError(err)) {
+      v2SupportCache.set(key, false);
+    }
     return null;
   }
 }
@@ -321,10 +372,17 @@ export async function checkHasVoted(id, milestoneIndex, attempt, voter, activeCo
 // Graceful optional v2 read: returns pending withdrawal bigint, or null when v1 contract lacks it.
 export async function getPendingWithdrawal(account, activeContract = null) {
   if (!account) return null;
+  const target = activeContract || readContract();
+  const key = cacheKeyForContract(target);
+  if (v2SupportCache.get(key) === false) return null;
   try {
-    const target = activeContract || readContract();
-    return await target.pendingWithdrawals(account);
-  } catch {
+    const result = await target.pendingWithdrawals(account);
+    v2SupportCache.set(key, true);
+    return result;
+  } catch (err) {
+    if (isMissingFunctionError(err)) {
+      v2SupportCache.set(key, false);
+    }
     return null;
   }
 }

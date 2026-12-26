@@ -83,18 +83,19 @@ export function isValidProofInput(raw = "") {
   return Boolean(sanitizeProofUrl(raw));
 }
 
-const CARD_THEMES = [
-  { bg: "linear-gradient(135deg, #d7f3e4 0%, #c8e5f7 100%)", accent: "#1e6f50", label: "Community" },
-  { bg: "linear-gradient(135deg, #e0e7ff 0%, #d8f3ec 100%)", accent: "#3949ab", label: "Innovation" },
-  { bg: "linear-gradient(135deg, #fef3c7 0%, #d9f2e6 100%)", accent: "#925c0e", label: "Impact" },
-  { bg: "linear-gradient(135deg, #dbeafe 0%, #ede9fe 100%)", accent: "#4355b9", label: "Builder" },
-  { bg: "linear-gradient(135deg, #d1fae5 0%, #cffafe 100%)", accent: "#0f766e", label: "Sustainability" },
-  { bg: "linear-gradient(135deg, #fae8ff 0%, #dbeafe 100%)", accent: "#7e3af2", label: "Open Source" }
+const CARD_LABELS = [
+  "Community",
+  "Innovation",
+  "Impact",
+  "Builder",
+  "Sustainability",
+  "Open Source"
 ];
 
 export function getCampaignBanner(campaign) {
   const seed = Number(campaign?.id || 0) + (campaign?.title?.length || 0);
-  return CARD_THEMES[Math.abs(seed) % CARD_THEMES.length];
+  const idx = Math.abs(seed) % CARD_LABELS.length;
+  return { className: `banner-${idx}`, label: CARD_LABELS[idx] };
 }
 
 export function errorText(error) {

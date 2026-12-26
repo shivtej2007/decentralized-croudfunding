@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangleIcon,
   ArrowLeftIcon,
@@ -33,6 +33,7 @@ import {
   getPendingWithdrawal,
   NETWORK_NAME,
   readContract,
+  runWithReadFallback,
   SEPOLIA_CHAIN_ID,
   SEPOLIA_CHAIN_ID_HEX,
   toWei
@@ -123,6 +124,7 @@ export default function App() {
   const [wrongNetwork, setWrongNetwork] = useState(false);
   const [campaigns, setCampaigns] = useState([]);
   const [loadingCampaigns, setLoadingCampaigns] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [selectedId, setSelectedId] = useState(parseCampaignIdFromHash);
   const [busy, setBusy] = useState(false);
   const [txState, setTxState] = useState(null); // { status: "pending" | "confirmed", label, hash }
@@ -138,6 +140,13 @@ export default function App() {
   const [pendingWithdrawal, setPendingWithdrawal] = useState(null);
 
   const contractAddress = getContractAddress();
+  const contractRef = useRef(null);
+  const refreshSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+
+  useEffect(() => {
+    contractRef.current = contract;
+  }, [contract]);
 
   // Apply and persist theme
   useEffect(() => {
@@ -145,30 +154,40 @@ export default function App() {
     window.localStorage.setItem("mf-theme", theme);
   }, [theme]);
 
-  // Live 1-second tick for countdown timers & auto-enabling deadline/vote actions
+  // Tick every 1s on Campaign Detail view (for live countdowns), every 15s on grid view
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const intervalMs = selectedId != null ? 1000 : 15000;
+    const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
     return () => window.clearInterval(id);
-  }, []);
+  }, [selectedId]);
 
   // Hash routing listener for shareable campaign URLs & browser Back/Forward
   useEffect(() => {
-    const handleHashChange = () => setSelectedId(parseCampaignIdFromHash());
+    const handleHashChange = () => {
+      setSelectedId(parseCampaignIdFromHash());
+      setShowCreate(false);
+    };
     window.addEventListener("hashchange", handleHashChange);
     return () => window.removeEventListener("hashchange", handleHashChange);
   }, []);
 
   const openCampaign = useCallback((id) => {
+    setShowCreate(false);
     window.location.hash = `#/campaign/${id}`;
     setSelectedId(id);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
   const closeCampaign = useCallback(() => {
+    setShowCreate(false);
     if (window.location.hash) {
       window.location.hash = "#/";
     }
     setSelectedId(null);
+  }, []);
+
+  const closeCreateModal = useCallback(() => {
+    setShowCreate(false);
   }, []);
 
   const refreshBalance = useCallback(async (addr, provider = null) => {
@@ -180,19 +199,27 @@ export default function App() {
     setBalance(bal);
   }, []);
 
-  const refresh = useCallback(
-    async (activeContract = contract, { showLoader = false } = {}) => {
-      if (!activeContract) return;
-      if (showLoader) setLoadingCampaigns(true);
-      try {
-        const count = Number(await activeContract.campaignCount());
-        const rows = [];
-        for (let id = 0; id < count; id++) {
+  // Stable refresh callback (zero dependency on `contract` state!) to prevent infinite loops.
+  // Uses sequence counter so stale overlapping responses never overwrite newer state.
+  // Keeps existing campaign cards visible during manual refreshes instead of blinking skeletons.
+  const refresh = useCallback(async (activeContract = null, { isInitial = false } = {}) => {
+    const seq = ++refreshSeqRef.current;
+    if (isInitial && !hasLoadedOnceRef.current) {
+      setLoadingCampaigns(true);
+    } else {
+      setRefreshing(true);
+    }
+
+    const fetchFromContract = async (target) => {
+      const count = Number(await target.campaignCount());
+      const ids = Array.from({ length: count }, (_, i) => i);
+      const rows = await Promise.all(
+        ids.map(async (id) => {
           const [c, milestones] = await Promise.all([
-            activeContract.getCampaign(id),
-            activeContract.getMilestones(id)
+            target.getCampaign(id),
+            target.getMilestones(id)
           ]);
-          rows.push({
+          return {
             id,
             creator: c[0],
             title: c[1],
@@ -214,29 +241,44 @@ export default function App() {
               noWeight: m[6],
               attempts: Number(m[7])
             }))
-          });
-        }
-        setCampaigns(rows.reverse());
-      } finally {
-        setLoadingCampaigns(false);
-      }
-    },
-    [contract]
-  );
+          };
+        })
+      );
+      return rows.reverse();
+    };
 
-  // Initial load + silent wallet auto-reconnect via eth_accounts
+    try {
+      const target = activeContract || contractRef.current;
+      const rows = target
+        ? await fetchFromContract(target)
+        : await runWithReadFallback(fetchFromContract);
+
+      if (seq !== refreshSeqRef.current) return;
+      hasLoadedOnceRef.current = true;
+      setCampaigns(rows);
+    } finally {
+      if (seq === refreshSeqRef.current) {
+        setLoadingCampaigns(false);
+        setRefreshing(false);
+      }
+    }
+  }, []);
+
+  // Run initial load + silent wallet auto-reconnect EXACTLY ONCE on mount.
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const target = readContract();
-        await refresh(target, { showLoader: true });
+        await refresh(null, { isInitial: true });
       } catch (e) {
         if (active) {
           setLoadingCampaigns(false);
+          setRefreshing(false);
           setError(errorText(e));
         }
       }
+
+      if (window.localStorage.getItem("mf-disconnected") === "1") return;
 
       try {
         const session = await getAuthorizedSession();
@@ -246,9 +288,11 @@ export default function App() {
         setWrongNetwork(Boolean(session.wrongNetwork));
         if (session.contract && !session.wrongNetwork) {
           setContract(session.contract);
+          contractRef.current = session.contract;
           await refreshBalance(session.account, session.walletProvider);
         } else {
           setContract(null);
+          contractRef.current = null;
           setBalance(null);
         }
       } catch {
@@ -258,7 +302,8 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [refresh, refreshBalance]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Check creator pull-payment withdrawal balance if contract supports v2 ABI
   useEffect(() => {
@@ -285,6 +330,7 @@ export default function App() {
         setAccount("");
         setBalance(null);
         setContract(null);
+        contractRef.current = null;
         setWrongNetwork(false);
         setPendingWithdrawal(null);
         setNotice("Wallet disconnected.");
@@ -299,6 +345,7 @@ export default function App() {
         if (onSepolia) {
           const session = await createSignedSession(walletProvider);
           setContract(session.contract);
+          contractRef.current = session.contract;
           setAccount(session.account);
           setError("");
           await Promise.all([
@@ -308,6 +355,7 @@ export default function App() {
           setNotice(`Switched to account ${shortAddress(session.account)}.`);
         } else {
           setContract(null);
+          contractRef.current = null;
           setBalance(null);
           setError(`Wrong network selected. Switch to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
         }
@@ -322,6 +370,7 @@ export default function App() {
 
       if (!onSepolia) {
         setContract(null);
+        contractRef.current = null;
         setBalance(null);
         setNotice("");
         setError(`Wrong network selected. Switch to ${NETWORK_NAME} (Chain ID ${SEPOLIA_CHAIN_ID}).`);
@@ -333,6 +382,7 @@ export default function App() {
         if (Array.isArray(accounts) && accounts.length) {
           const session = await createSignedSession(walletProvider);
           setContract(session.contract);
+          contractRef.current = session.contract;
           setAccount(session.account);
           setError("");
           await Promise.all([
@@ -344,6 +394,7 @@ export default function App() {
           setAccount("");
           setBalance(null);
           setContract(null);
+          contractRef.current = null;
           setError("");
         }
       } catch (e) {
@@ -368,14 +419,13 @@ export default function App() {
     setNotice("");
     try {
       const result = await connectWallet();
+      window.localStorage.removeItem("mf-disconnected");
       setWalletProvider(result.walletProvider);
       setContract(result.contract);
+      contractRef.current = result.contract;
       setAccount(result.account);
       setWrongNetwork(false);
-      await Promise.all([
-        refresh(result.contract),
-        refreshBalance(result.account, result.walletProvider)
-      ]);
+      await refreshBalance(result.account, result.walletProvider);
       setNotice(`Wallet connected on ${NETWORK_NAME} (${shortAddress(result.account)}).`);
     } catch (e) {
       setError(errorText(e));
@@ -385,9 +435,11 @@ export default function App() {
   }
 
   function disconnect() {
+    window.localStorage.setItem("mf-disconnected", "1");
     setAccount("");
     setBalance(null);
     setContract(null);
+    contractRef.current = null;
     setWalletProvider(null);
     setWrongNetwork(false);
     setPendingWithdrawal(null);
@@ -415,8 +467,10 @@ export default function App() {
         providerToUse = connected.walletProvider;
         active = connected.contract;
         activeAccount = connected.account;
+        window.localStorage.removeItem("mf-disconnected");
         setWalletProvider(connected.walletProvider);
         setContract(connected.contract);
+        contractRef.current = connected.contract;
         setAccount(connected.account);
         setWrongNetwork(false);
       } else {
@@ -475,8 +529,6 @@ export default function App() {
       }
     } catch (e) {
       setError(errorText(e));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -868,17 +920,11 @@ export default function App() {
                   type="button"
                   className="outline-btn refresh-btn"
                   onClick={() => {
-                    try {
-                      refresh(contract || readContract(), { showLoader: true }).catch((e) =>
-                        setError(errorText(e))
-                      );
-                    } catch (e) {
-                      setError(errorText(e));
-                    }
+                    refresh(null).catch((e) => setError(errorText(e)));
                   }}
-                  disabled={busy || loadingCampaigns}
+                  disabled={busy || loadingCampaigns || refreshing}
                 >
-                  <RefreshIcon size={15} className={loadingCampaigns ? "spin" : ""} /> Refresh
+                  <RefreshIcon size={15} className={loadingCampaigns || refreshing ? "spin" : ""} /> Refresh
                 </button>
               </div>
 
@@ -981,10 +1027,7 @@ export default function App() {
                           </span>
                           <span className="campaign-id">#{c.id}</span>
                         </div>
-                        <div
-                          className="campaign-art"
-                          style={{ background: banner.bg, color: banner.accent }}
-                        >
+                        <div className={`campaign-art ${banner.className}`}>
                           <CampaignCategoryIcon title={c.title} size={32} />
                           <span className="art-label">{banner.label}</span>
                         </div>
@@ -1042,7 +1085,7 @@ export default function App() {
 
       {showCreate && (
         <CreateCampaign
-          onClose={() => setShowCreate(false)}
+          onClose={closeCreateModal}
           onSubmit={createCampaign}
           busy={busy}
         />
@@ -1068,19 +1111,24 @@ function CreateCampaign({ onClose, onSubmit, busy }) {
   const update = (i, key, value) =>
     setMilestones((old) => old.map((m, n) => (n === i ? { ...m, [key]: value } : m)));
 
-  // Lock background scroll & close on Escape key
+  // Lock background scroll & close on Escape key (only re-bind if callback changes)
+  const busyRef = useRef(busy);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKeyDown = (e) => {
-      if (e.key === "Escape" && !busy) onClose();
+      if (e.key === "Escape" && !busyRef.current) onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [busy, onClose]);
+  }, [onClose]);
 
   return (
     <div
